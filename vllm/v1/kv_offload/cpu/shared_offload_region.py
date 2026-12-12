@@ -6,6 +6,7 @@ import errno
 import functools
 import mmap
 import os
+import sys
 import time
 from collections.abc import Callable, Iterator
 from ctypes import c_int, c_long, c_size_t, c_void_p
@@ -17,6 +18,7 @@ from vllm.distributed.device_communicators.shm_broadcast import (
     check_shm_free_space,
 )
 from vllm.logger import init_logger
+from vllm.utils.cpu_resource_utils import get_available_memory
 from vllm.utils.math_utils import cdiv, round_up
 from vllm.v1.kv_offload.cpu.host_register import host_unregister
 
@@ -94,6 +96,9 @@ class SharedOffloadRegion:
     the rest open the existing file and wait until it reaches the expected
     size.  Each worker then mmap()s the full file.
 
+    For memfd, the first opener atomically publishes a symlink to its
+    already-sized descriptor. Only the link lives in /dev/shm.
+
     File path: /dev/shm/vllm_offload_{engine_id}.mmap.  When a barrier is
     given, the path is unlinked once every worker has mapped the file, so
     the kernel reclaims the memory when the last worker exits, no matter
@@ -106,6 +111,7 @@ class SharedOffloadRegion:
     """
 
     BLOCK_SIZE_ALIGNMENT: int = mmap.PAGESIZE
+    fd: int | None = None
 
     def __init__(
         self,
@@ -119,6 +125,7 @@ class SharedOffloadRegion:
         creator_memory_check: Callable[[int], None] | None = None,
         populate_shard: tuple[int, int] | None = None,
         num_segments: int = 1,
+        use_memfd: bool = False,
     ) -> None:
         self.page_size = mmap.PAGESIZE
         assert kv_bytes_per_chunk % self.page_size == 0
@@ -128,7 +135,12 @@ class SharedOffloadRegion:
         self.total_size_bytes = self.num_chunks * self._row_stride
         self.cpu_page_size = cpu_page_size
 
-        self.mmap_path = f"/dev/shm/vllm_offload_{engine_id}.mmap"
+        self.use_memfd = use_memfd
+        if use_memfd and num_segments != 1:
+            raise ValueError("memfd requires a single shared region")
+        name = f"vllm_offload_{engine_id}"
+        suffix = "memfd" if use_memfd else "mmap"
+        self.mmap_path = f"/dev/shm/{name}.{suffix}"
         num_segments = min(num_segments, self.total_size_bytes // _MIN_SEGMENT_BYTES)
         alignment = 2 << 20 if num_chunks == 1 else self._row_stride
         segment_bytes = round_up(
@@ -151,43 +163,15 @@ class SharedOffloadRegion:
             # exclusive upper bound for this worker's area within each row
             self._worker_area_end = (rank + 1) * cpu_page_size
         barriers_remaining = 2 if populate_shard is not None else 1
+        self.mmap_obj: mmap.mmap | None = None
         try:
-            try:
-                self.fd: int | None = os.open(
-                    self.mmap_path, os.O_CREAT | os.O_EXCL | os.O_RDWR, 0o600
-                )
-            except FileExistsError:
-                # Joiner path — another worker won O_EXCL. Reopen and wait
-                # for the file to reach expected size.
-                self.fd = os.open(self.mmap_path, os.O_RDWR)
-                _wait_for_file_size(self.fd, self._segments[0][2])
-                logger.info("Opened existing mmap file %s", self.mmap_path)
+            if use_memfd:
+                self._open_memfd(name, creator_memory_check)
             else:
-                # Creator path. We won O_EXCL, so we own the file: any
-                # failure here must clean up so concurrent joiners don't
-                # land on a 0-byte stub and spin in _wait_for_file_size
-                # for the full 30 s timeout.
-                self._creator = True
-                if creator_memory_check is not None:
-                    creator_memory_check(self.total_size_bytes)
-                check_shm_free_space(
-                    self.total_size_bytes,
-                    allocation_name="CPU KV offload shared region in /dev/shm",
-                )
-                for path, _, length in self._segments[1:]:
-                    fd = os.open(path, os.O_CREAT | os.O_EXCL | os.O_RDWR, 0o600)
-                    os.ftruncate(fd, length)
-                    os.close(fd)
-                # Joiners wait for the first file, so size it last.
-                os.ftruncate(self.fd, self._segments[0][2])
-                logger.info(
-                    "Created mmap file %s (%.2f GB)",
-                    self.mmap_path,
-                    self.total_size_bytes / 1e9,
-                )
+                self._open_shm(creator_memory_check)
 
+            assert self.fd is not None
             single = len(self._segments) == 1
-            self.mmap_obj: mmap.mmap | None = None
             if single:
                 self.mmap_obj = mmap.mmap(
                     self.fd,
@@ -196,6 +180,8 @@ class SharedOffloadRegion:
                     prot=mmap.PROT_READ | mmap.PROT_WRITE,
                 )
             else:
+                if sys.platform != "linux":
+                    raise RuntimeError("Segmented CPU offload requires Linux")
                 reservation = os.memfd_create("vllm_offload_reservation")
                 try:
                     os.ftruncate(reservation, self.total_size_bytes)
@@ -208,6 +194,8 @@ class SharedOffloadRegion:
                 finally:
                     os.close(reservation)
                 self._map_segments()
+            if use_memfd and sys.platform == "linux":
+                self.mmap_obj.madvise(mmap.MADV_DONTDUMP)
             if barrier is not None:
                 barriers_remaining -= 1
                 barrier()
@@ -226,16 +214,19 @@ class SharedOffloadRegion:
                 if barrier is not None:
                     barriers_remaining -= 1
                     barrier()
+            elif not (use_memfd and rank is None):
+                # In tiering the workers populate and pin their own slots.
+                self._populate()
         except Exception:
             if self._creator:
                 self._unlink()
                 self._creator = False
-            if hasattr(self, "mmap_obj") and self.mmap_obj is not None:
+            if self.mmap_obj is not None:
                 # The prefault traceback may retain an exported buffer.
                 with contextlib.suppress(BufferError):
                     self.mmap_obj.close()
                 self.mmap_obj = None
-            if hasattr(self, "fd") and self.fd is not None:
+            if self.fd is not None:
                 os.close(self.fd)
                 self.fd = None
             # Join remaining barriers so peers do not wait until the collective
@@ -257,18 +248,89 @@ class SharedOffloadRegion:
         self.is_pinned: bool = False
         self.pinned_addresses: list[int] = []
 
-        if populate_shard is not None:
-            return
+    def _open_memfd(
+        self, name: str, creator_memory_check: Callable[[int], None] | None
+    ) -> None:
+        if sys.platform != "linux":
+            raise RuntimeError("The memfd CPU memory backend requires Linux")
+        # A joiner needs no additional RAM even if the creator already
+        # populated the entire region. Only publish a suitably sized fd.
+        available = get_available_memory()
+        if self.total_size_bytes > available and not os.path.lexists(self.mmap_path):
+            raise RuntimeError(
+                f"CPU KV memfd needs {self.total_size_bytes} bytes, "
+                f"only {available} available. Reduce cpu_bytes_to_use."
+            )
+        self.fd = os.memfd_create(name)
+        os.fchmod(self.fd, 0o600)
+        os.ftruncate(self.fd, self.total_size_bytes)
+        try:
+            os.symlink(f"/proc/{os.getpid()}/fd/{self.fd}", self.mmap_path)
+        except FileExistsError:
+            os.close(self.fd)
+            self.fd = None
+            self.fd = os.open(self.mmap_path, os.O_RDWR)
+            target = os.readlink(f"/proc/self/fd/{self.fd}")
+            if (
+                target != f"/memfd:{name} (deleted)"
+                or os.fstat(self.fd).st_size != self.total_size_bytes
+            ):
+                raise RuntimeError(
+                    f"Unexpected shared memfd at {self.mmap_path}"
+                ) from None
+        else:
+            self._creator = True
+            if creator_memory_check is not None:
+                creator_memory_check(self.total_size_bytes)
+            logger.info(
+                "Created CPU KV memfd %s (%d bytes)", name, self.total_size_bytes
+            )
+
+    def _open_shm(self, creator_memory_check: Callable[[int], None] | None) -> None:
+        try:
+            self.fd = os.open(self.mmap_path, os.O_CREAT | os.O_EXCL | os.O_RDWR, 0o600)
+        except FileExistsError:
+            # Joiner path — another worker won O_EXCL. Reopen and wait
+            # for the file to reach expected size.
+            self.fd = os.open(self.mmap_path, os.O_RDWR)
+            _wait_for_file_size(self.fd, self._segments[0][2])
+            logger.info("Opened existing mmap file %s", self.mmap_path)
+        else:
+            # Creator path. We won O_EXCL, so we own the file: any
+            # failure here must clean up so concurrent joiners don't
+            # land on a 0-byte stub and spin in _wait_for_file_size
+            # for the full 30 s timeout.
+            self._creator = True
+            if creator_memory_check is not None:
+                creator_memory_check(self.total_size_bytes)
+            check_shm_free_space(
+                self.total_size_bytes,
+                allocation_name="CPU KV offload shared region in /dev/shm",
+            )
+            for path, _, length in self._segments[1:]:
+                fd = os.open(path, os.O_CREAT | os.O_EXCL | os.O_RDWR, 0o600)
+                os.ftruncate(fd, length)
+                os.close(fd)
+            # Joiners wait for the first file, so size it last.
+            os.ftruncate(self.fd, self._segments[0][2])
+            logger.info(
+                "Created mmap file %s (%.2f GB)",
+                self.mmap_path,
+                self.total_size_bytes / 1e9,
+            )
+
+    def _populate(self) -> None:
+        assert self.mmap_obj is not None
         populate_write_fn = _get_populate_write_fn(self.mmap_obj)
 
-        if rank is not None:
+        if self.rank is not None:
             # Populate only this worker's pages (one slot per chunk row).
             _t0 = time.perf_counter()
             for offset, length in self.iter_worker_slot_ranges():
                 populate_write_fn(self.mmap_obj, offset, length)
             logger.debug(
                 "MADV_POPULATE_WRITE loop: %d chunks in %.3f s",
-                num_chunks,
+                self.num_chunks,
                 time.perf_counter() - _t0,
             )
         else:

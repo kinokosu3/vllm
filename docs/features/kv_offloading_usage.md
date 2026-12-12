@@ -103,6 +103,7 @@ Secondary tiers are not supported yet on engines whose workers span several node
 | --- | --- | --- | --- | --- |
 | `spec_name` | no | `CPUOffloadingSpec` | both | Set to `TieringOffloadingSpec` for multi-tier. |
 | `cpu_bytes_to_use` | yes | — | both | Total bytes of host memory reserved for the CPU tier across all workers (not per-worker). |
+| `cpu_memory_backend` | no | `"shm"` | multi-tier | Use `"memfd"` on Linux to allocate the CPU primary outside the `/dev/shm` mount quota. Only a descriptor symlink lives there. Workers and the scheduler must be able to open each other's `/proc/<pid>/fd` entries. The region must fit available host and cgroup memory at startup. Leave headroom for non-KV allocations. Host registration is required and startup fails if pinning fails. Secondary-tier writes and backpressure are unchanged. |
 | `block_size` | no | GPU block size | both | Offloaded block size in tokens; must be a multiple of the GPU block size. Mutually exclusive with `blocks_per_chunk`. |
 | `blocks_per_chunk` | no | `1` | both | Offloaded chunk size in GPU blocks; must be > 0. Alternative to `block_size` for models whose KV cache groups have different block sizes. |
 | `eviction_policy` | no | `lru` | both | Primary tier policy: built-in `lru`/`arc`, or a custom `CachePolicy` name (see [Custom Eviction Policies](#custom-eviction-policies)). |

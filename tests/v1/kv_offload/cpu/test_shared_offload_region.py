@@ -17,6 +17,7 @@ from unittest.mock import MagicMock, call
 import pytest
 
 from vllm.utils.system_utils import get_mp_context
+from vllm.v1.kv_offload.base import CanonicalKVCaches
 from vllm.v1.kv_offload.cpu import gpu_worker
 from vllm.v1.kv_offload.cpu import host_register as host_register_module
 from vllm.v1.kv_offload.cpu import shared_offload_region as region_module
@@ -170,6 +171,7 @@ def _mp_race_construct_and_write(
     fill_value: int,
     done_queue,
     cleanup_queue,
+    use_memfd: bool = False,
 ) -> None:
     """Race to construct a SharedOffloadRegion, write fill_value, then wait
     for the parent's cleanup signal before tearing down.  The wait gives the
@@ -181,6 +183,7 @@ def _mp_race_construct_and_write(
             rank=rank,
             kv_bytes_per_chunk=num_workers * cpu_page_size,
             cpu_page_size=cpu_page_size,
+            use_memfd=use_memfd,
         )
         t = region.create_next_worker_view(cpu_page_size)
         t[:, :] = fill_value
@@ -805,7 +808,8 @@ def test_multi_worker_race_shared_memory_visible(iid):
         _cleanup_file(regions[0].mmap_path)
 
 
-def test_multiprocess_race_construct_and_write(iid):
+@pytest.mark.parametrize("use_memfd", [False, True])
+def test_multiprocess_race_construct_and_write(iid, use_memfd):
     """N processes race to construct the same SharedOffloadRegion, each writes
     fill_value = rank+1 into their slot; parent verifies interleaved layout."""
     num_workers = 4
@@ -827,6 +831,7 @@ def test_multiprocess_race_construct_and_write(iid):
                 rank + 1,
                 done_queue,
                 cleanup_queue,
+                use_memfd,
             ),
         )
         for rank in range(num_workers)
@@ -843,8 +848,11 @@ def test_multiprocess_race_construct_and_write(iid):
         assert r["error"] is None, f"rank {rank}: {r['error']}"
 
     # Read the raw file while all workers still hold it open.
-    mmap_path = f"/dev/shm/vllm_offload_{iid}.mmap"
+    suffix = "memfd" if use_memfd else "mmap"
+    mmap_path = f"/dev/shm/vllm_offload_{iid}.{suffix}"
     with open(mmap_path, "rb") as f:
+        if use_memfd:
+            assert os.readlink(f"/proc/self/fd/{f.fileno()}").startswith("/memfd:")
         raw = f.read()
 
     for chunk in range(num_chunks):
@@ -862,6 +870,7 @@ def test_multiprocess_race_construct_and_write(iid):
     for p in procs:
         p.join(timeout=10)
         assert p.exitcode == 0
+    assert not os.path.lexists(mmap_path)
 
 
 # ---------------------------------------------------------------------------
@@ -1210,6 +1219,32 @@ def test_creator_memory_check_runs_only_for_creator(iid):
             joiner.cleanup()
         creator.cleanup()
         _cleanup_file(creator.mmap_path)
+
+
+def test_memfd_rejects_unpinned_worker(iid, host_register):
+    register, _ = host_register
+    register.return_value = False
+    region = SharedOffloadRegion(iid, 4, 0, PAGE_SIZE, PAGE_SIZE, use_memfd=True)
+    try:
+        with pytest.raises(RuntimeError, match="requires pinned host memory"):
+            gpu_worker.CPUOffloadingWorker(
+                kv_caches=CanonicalKVCaches(tensors=[], group_data_refs=[]),
+                blocks_per_chunk=1,
+                num_cpu_chunks=4,
+                mmap_region=region,
+            )
+    finally:
+        region.cleanup()
+
+
+def test_memfd_rejects_mismatched_scheduler_size(iid):
+    worker = SharedOffloadRegion(iid, 4, 0, PAGE_SIZE, PAGE_SIZE, use_memfd=True)
+    try:
+        with pytest.raises(RuntimeError, match="Unexpected shared memfd"):
+            SharedOffloadRegion(iid, 5, None, PAGE_SIZE, PAGE_SIZE, use_memfd=True)
+        assert os.fstat(worker.fd).st_size == 4 * PAGE_SIZE
+    finally:
+        worker.cleanup()
 
 
 def test_insufficient_space_raises_clear_error(monkeypatch):

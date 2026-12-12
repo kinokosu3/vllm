@@ -634,11 +634,13 @@ def test_tiering_offloading() -> None:
         del llm
 
 
-def test_fs_tiering_offloading(tmp_path) -> None:
+@pytest.mark.parametrize("cpu_memory_backend", ["shm", "memfd"])
+def test_fs_tiering_offloading(tmp_path, cpu_memory_backend) -> None:
     """Tests OffloadingConnector with TieringOffloadingSpec
     + fs secondary tier."""
     extra_config: dict = {
         "cpu_bytes_to_use": 1 << 30,
+        "cpu_memory_backend": cpu_memory_backend,
         "block_size": CPU_BLOCK_SIZES,
         "spec_name": "TieringOffloadingSpec",
         "secondary_tiers": [{"type": "fs", "root_dir": str(tmp_path)}],

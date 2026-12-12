@@ -795,6 +795,15 @@ class CPUOffloadingWorker(OffloadingWorker):
         logger.info("Allocating %d CPU tensors...", len(kv_caches.tensors))
         if mmap_region is not None and pin_memory:
             pin_mmap_region(mmap_region, worker_slot_only=not canonical_layout)
+        if (
+            mmap_region is not None
+            and mmap_region.use_memfd
+            and not mmap_region.is_pinned
+        ):
+            raise RuntimeError(
+                "CPU KV memfd requires pinned host memory. Check host registration "
+                "and reduce cpu_bytes_to_use."
+            )
         host_memory_is_pinned = pin_memory and (
             mmap_region is None or mmap_region.is_pinned
         )

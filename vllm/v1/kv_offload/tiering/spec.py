@@ -7,6 +7,7 @@ and configurable secondary tiers (e.g., Storage, Network).
 
 Configuration via kv_connector_extra_config:
   - cpu_bytes_to_use: (required) Bytes to allocate for CPU primary tier
+  - cpu_memory_backend: (optional) "shm" (default) or "memfd" on Linux
   - block_size: (optional) Tokens per offloaded chunk (default: GPU block size)
   - eviction_policy: (optional) Primary tier eviction policy: built-in "lru"/
     "arc", or the name of a policy registered via CachePolicyFactory, or an
@@ -333,6 +334,11 @@ class TieringOffloadingSpec(CPUOffloadingSpec):
         # Redeclare for mypy: parent sets this but `--follow-imports skip` hides it
         self._manager: OffloadingManager | None = None
 
+        backend = self.extra_config.get("cpu_memory_backend", "shm")
+        if backend not in ("shm", "memfd"):
+            raise ValueError("cpu_memory_backend must be 'shm' or 'memfd'")
+        self._use_memfd = backend == "memfd"
+
         # Parse secondary tier configurations
         self.secondary_tier_configs = self.extra_config.get("secondary_tiers", [])
         if not isinstance(self.secondary_tier_configs, list):
@@ -410,6 +416,7 @@ class TieringOffloadingSpec(CPUOffloadingSpec):
                 # primary tier can eagerly create a memoryview over _base.
                 scheduler_mmap = SharedOffloadRegion(
                     engine_id=self._engine_id,
+                    use_memfd=self._use_memfd,
                     num_chunks=self.num_chunks,
                     rank=None,
                     kv_bytes_per_chunk=self.kv_bytes_per_chunk,
@@ -545,6 +552,7 @@ class TieringOffloadingSpec(CPUOffloadingSpec):
         rank = 0 if self.replicated_layout else self.config.parallel.rank
         worker_mmap = SharedOffloadRegion(
             engine_id=self._engine_id,
+            use_memfd=self._use_memfd,
             num_chunks=self.num_chunks,
             rank=rank,
             kv_bytes_per_chunk=self.kv_bytes_per_chunk,
