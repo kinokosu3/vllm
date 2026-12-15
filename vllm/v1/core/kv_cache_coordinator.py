@@ -370,6 +370,15 @@ class KVCacheCoordinator(ABC):
             self.scheduler_block_size,
             use_eagle=bool(self.drop_eagle_group_ids),
         )
+        history = request.doki_history_boundary
+        if (
+            history
+            and not self.drop_eagle_group_ids
+            and history % self.scheduler_block_size == 0
+            and history not in boundaries
+            and history != request.shared_prefix_boundary
+        ):
+            boundaries += (history,)
         for group_id, manager in enumerate(self.single_type_managers):
             if not manager.enable_caching:
                 continue

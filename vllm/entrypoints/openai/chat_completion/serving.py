@@ -26,6 +26,10 @@ from vllm.entrypoints.generate.base.serving import (
     clamp_prompt_logprobs,
     format_token_id_placeholder,
 )
+from vllm.entrypoints.openai.chat_completion.gemma4_history import (
+    REVISION,
+    gemma_history_position,
+)
 from vllm.entrypoints.openai.chat_completion.message_assembly import (
     assemble_chat_message_fields,
 )
@@ -300,6 +304,57 @@ class OpenAIServingChat(GenerateBaseServing):
             self._create_chat_completion(request, raw_request), request, raw_request
         )
 
+    async def _doki_history_boundary(
+        self, request: ChatCompletionRequest, full_ids: list[int] | None
+    ) -> int:
+        # Only the internal Gemma chat path supplies this message index.
+        end = (request.vllm_xargs or {}).get("doki_history_end_exclusive")
+        if (
+            type(end) is not int
+            or not 1 < end < len(request.messages)
+            or self.model_config.served_model_name != "gemma-4-12b-fp8"
+            or self.engine_client.vllm_config.speculative_config is not None
+            or full_ids is None
+            or request.truncate_prompt_tokens is not None
+            or request.kv_transfer_params is not None
+            or request.chat_template is not None
+            or request.tools
+            or request.continue_final_message
+            or not request.add_generation_prompt
+            or any(not isinstance(m.get("content"), str) for m in request.messages)
+        ):
+            return 0
+
+        if (
+            self.model_config.tokenizer_revision == REVISION
+            and self.chat_template is None
+            and request.chat_template_kwargs in (None, {}, {"enable_thinking": False})
+        ):
+            position = gemma_history_position(request.messages, end, full_ids)
+            if position is not None:
+                return position // 256 * 256
+
+        history = request.model_copy(
+            update={"messages": request.messages[:end], "add_generation_prompt": False}
+        )
+        result = await self.online_renderer.render_chat(history)
+        if isinstance(result, ErrorResponse):
+            return 0
+        _, (prompt,) = result
+        prefix = self._extract_prompt_components(prompt).token_ids
+        if prefix is None:
+            return 0
+
+        # Compare actual token IDs, including BOS and template delimiters.
+        # Keep only complete 256-token units shared by this deployment's
+        # scheduler and offload groups. Never count the prompt's last token.
+        limit = min(len(prefix), len(full_ids) - 1)
+        for i in range(limit):
+            if prefix[i] != full_ids[i]:
+                limit = i
+                break
+        return max(0, limit // 256 * 256)
+
     async def _create_chat_completion(
         self,
         request: ChatCompletionRequest,
@@ -368,6 +423,11 @@ class OpenAIServingChat(GenerateBaseServing):
                     max_tokens,
                     self.default_sampling_params,
                 )
+
+                if request.vllm_xargs and lora_request is None:
+                    sampling_params._doki_history_boundary = (
+                        await self._doki_history_boundary(request, prompt_token_ids)
+                    )
 
             self._log_inputs(
                 sub_request_id,

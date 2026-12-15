@@ -2021,6 +2021,18 @@ class OffloadingConnectorScheduler:
                 reachable_boundaries = (req.num_prompt_tokens - 1,)
                 if req.shared_prefix_boundary:
                     reachable_boundaries += (req.shared_prefix_boundary,)
+                history = req.doki_history_boundary
+                if (
+                    history
+                    and history not in reachable_boundaries
+                    and self.config.alignment_tokens
+                    and history % self.config.alignment_tokens == 0
+                    and all(
+                        history % group.tokens_per_chunk == 0
+                        for group in self.config.kv_group_configs
+                    )
+                ):
+                    reachable_boundaries += (history,)
 
             for group_config, group_state in zip(
                 self.config.kv_group_configs, req_status.group_states
